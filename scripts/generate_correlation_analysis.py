@@ -1,139 +1,165 @@
 #!/usr/bin/env python3
-"""Regenerate results/correlations/r_error_correlations.csv (Table 7).
+"""Regenerate Table 7 (R-localization error vs. P/T delineation) and Section 4.8.
 
-For every LUDB test record: (1) run the Pan-Tompkins R-peak audit against
-that record's reference R annotations to get R-error measures, and (2) run
-the trained model on that record's windows to get downstream P-wave F1,
-T-wave F1, and P/T Macro F1. Then Spearman-correlate the R-error measures
-against the downstream measures across all 180 records.
+Reproduces the "Reviewer 5" analysis in ``notebooks/ml2-completion77 (1)(8).ipynb``
+(cells 73, 76 and 77); definitions are in ``src/analysis/correlation_analysis.py``.
 
-Requires a trained, adapted checkpoint (e.g. an A4 checkpoint) — pass its
-config and normalization stats the same way as scripts/evaluate_ablation.py.
+For each LUDB record:
+1. R-peak audit: Pan-Tompkins peaks vs. annotated QRS ('N') fiducials,
+   one-to-one within 25 samples -> total R errors, missed R rate,
+   false-positive R rate, median R timing error.
+2. Downstream: the model predicts every R-centred window of the record;
+   P F1, T F1 and three-class macro F1 are computed sample-wise over them.
+3. Spearman correlations across records between 1 and 2.
+
+Record sets (--records):
+  test       (default) the real 180 held-out test records, as the paper intends.
+  published  the record set the published Table 7 actually used. Its
+             notebook cell rebuilt the split incorrectly and included all 20
+             adaptation records. Use only to reproduce the published numbers.
+
+Which model produced the published per-record F1 values is not recorded in
+any saved notebook (the input table ``r5_impact`` is never built in a saved
+cell); its name points to R5 (configs/developmental/R5.yaml). Pass the model
+you want to analyse with --config and --checkpoint.
 
 Usage:
-    python scripts/generate_correlation_analysis.py --config configs/A4.yaml \
-        --checkpoint checkpoints/A4_seed1.pth --ludb-dir /path/to/ludb/1.0.1/data
+    python scripts/generate_correlation_analysis.py \
+        --config configs/developmental/R5.yaml --checkpoint best_ml2_r5_post320.pth \
+        --ludb-dir /path/to/ludb/1.0.1/data --qtdb-dir /path/to/qtdb/1.0.0
+
+Outputs go to results/regenerated/correlations_<records>/:
+  per_record.csv                         one row per record (R errors, F1s, annotated P waves)
+  r_error_correlations.csv               Table 7 on all records of the set
+  r_error_correlations_with_p_waves.csv  Table 7 on records with >= 1 annotated P wave
+  difficult_records.csv                  Section 4.8: P F1 = 0, sorted by R errors
 """
 import argparse
-import json
-import re
 import sys
 from pathlib import Path
 
 import numpy as np
 import pandas as pd
-import torch
 import wfdb
-import yaml
 from scipy.signal import resample_poly
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
-from src.preprocessing.annotations import generate_labels  # noqa: E402
-from src.preprocessing.windowing import create_windows, time_channel  # noqa: E402
+from src.analysis.correlation_analysis import (  # noqa: E402
+    R_TOLERANCE_SAMPLES, ludb_records_for_table7, r_error_measures, record_sample_f1, spearman_correlation_table,
+)
+from src.analysis.event_metrics import extract_events  # noqa: E402
+from src.analysis.qualitative_analysis import summarize_qualitative_cases  # noqa: E402
+from src.preprocessing.load_ludb import list_ludb_records, load_ludb_signal  # noqa: E402
 from src.preprocessing.normalization import apply  # noqa: E402
-from src.models.cnn_bilstm import RPeakGuidedML2, RPeakTimeML2  # noqa: E402
-from src.training.train import predict  # noqa: E402
+from src.preprocessing.windowing import PRE, create_windows, time_channel  # noqa: E402
+from src.r_peak.matching import match_r_peaks, reference_r_peaks  # noqa: E402
 from src.r_peak.pan_tompkins import pan_tompkins_r_peaks  # noqa: E402
-from src.r_peak.matching import reference_r_peaks  # noqa: E402
-from src.r_peak.audit import audit_record  # noqa: E402
-from src.analysis.event_metrics import event_level_metrics  # noqa: E402
-from src.analysis.correlation_analysis import spearman_correlation_table, significance_code  # noqa: E402
+from src.training.checkpoints import load_config, load_model, read_split, resolve_normalization  # noqa: E402
+from src.training.train import predict  # noqa: E402
 
-MODELS = {'RPeakGuidedML2': RPeakGuidedML2, 'RPeakTimeML2': RPeakTimeML2}
+FS = 250.0
 
 
-def read_split(name):
-    return [l.strip() for l in (ROOT / 'data' / 'splits' / name).read_text().splitlines() if l.strip()]
-
-
-def resolve_norm_path(checkpoint_path, cfg):
-    match = re.match(r'(.+)_seed(\d+)\.pth$', checkpoint_path.name)
-    experiment, seed = match.group(1), match.group(2)
-    if experiment == 'A4':
-        experiment = cfg['training'].get('base_checkpoint', 'A3')
-    return checkpoint_path.parent / f'{experiment}_seed{seed}_norm.json'
-
-
-def per_record_analysis(record_name, ludb_dir, model, device, post, use_time_channel, mean, std):
+def r_audit(record_name, ludb_dir):
+    """Cell 73: the audit runs on the float64 lead-II signal, resampled to 250 Hz."""
     path = str(ludb_dir / record_name)
     record = wfdb.rdrecord(path)
-    lead = record.sig_name.index('ii')
-    ecg = resample_poly(record.p_signal[:, lead].astype(np.float32), up=1, down=2)
-    annotation = wfdb.rdann(path, 'ii')
-    labels = generate_labels(annotation, len(ecg), sample_scale=0.5)
-    size = min(len(ecg), len(labels))
-    ecg, labels = ecg[:size], labels[:size]
+    signal = resample_poly(record.p_signal[:, record.sig_name.index('ii')], up=1, down=2)
+    detected = pan_tompkins_r_peaks(signal, int(FS))
+    annotated = reference_r_peaks(wfdb.rdann(path, 'ii'), sample_scale=0.5)
+    matched, fp, fn, signed_errors = match_r_peaks(detected, annotated, R_TOLERANCE_SAMPLES)
+    abs_errors_ms = np.abs(signed_errors) * 1000.0 / FS
+    return r_error_measures(len(matched), len(fp), len(fn), abs_errors_ms)
 
-    detected_r = pan_tompkins_r_peaks(ecg, 250.0)
-    reference_r = reference_r_peaks(annotation, sample_scale=0.5)
-    r_audit = audit_record(detected_r, reference_r, sampling_rate_hz=250.0)
-    total_r = r_audit['tp'] + r_audit['fn']
-    r_errors = {
-        'total_r_errors': r_audit['fp'] + r_audit['fn'],
-        'missed_r_rate': r_audit['fn'] / total_r if total_r else np.nan,
-        'false_positive_r_rate': r_audit['fp'] / total_r if total_r else np.nan,
-        'r_timing_error_ms': r_audit['mean_timing_error_ms'],
-    }
 
-    X, y = create_windows(ecg, labels, detected_r, post)
-    if not len(X):
-        return {**r_errors, 'record': record_name, 'p_f1': np.nan, 't_f1': np.nan, 'pt_macro_f1': np.nan}
-    X = apply(X, mean, std)
-    X = time_channel(X, pre=120, post=post) if use_time_channel else X[:, None]
-    y_pred = predict(model, X, device)
-
-    p_f1 = event_level_metrics(y, y_pred, class_index=1)['f1']
-    t_f1 = event_level_metrics(y, y_pred, class_index=2)['f1']
-    pt_macro_f1 = np.nanmean([p_f1, t_f1])
-    return {**r_errors, 'record': record_name, 'p_f1': p_f1, 't_f1': t_f1, 'pt_macro_f1': pt_macro_f1}
+def downstream(record_name, ludb_dir, model, cfg, mean, std, device):
+    post = cfg['window']['post_r']
+    ecg, labels, _ = load_ludb_signal(record_name, ludb_dir)
+    windows, window_labels = create_windows(ecg, labels, pan_tompkins_r_peaks(ecg, FS), post)
+    reference_p_waves = len(extract_events(labels, 1))
+    if not len(windows):
+        return {'p_f1': np.nan, 't_f1': np.nan, 'macro_f1': np.nan,
+                'reference_p_waves': reference_p_waves, 'windows': 0}
+    features = apply(windows, mean, std)
+    if cfg['window'].get('temporal_position_channel', False):
+        features = time_channel(features, pre=PRE, post=post)
+    else:
+        features = features[:, None]
+    predictions = predict(model, features, device)
+    return {**record_sample_f1(window_labels, predictions),
+            'reference_p_waves': reference_p_waves, 'windows': int(len(windows))}
 
 
 def main():
-    parser = argparse.ArgumentParser()
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument('--config', required=True, type=Path)
     parser.add_argument('--checkpoint', required=True, type=Path)
     parser.add_argument('--ludb-dir', required=True, type=Path)
+    parser.add_argument('--records', choices=['test', 'published'], default='test')
+    parser.add_argument('--qtdb-dir', type=Path, default=None,
+                        help='Recompute QTDB-training normalization statistics from raw QTDB.')
+    parser.add_argument('--norm-json', type=Path, default=None)
+    parser.add_argument('--train-mean', type=float, default=None)
+    parser.add_argument('--train-std', type=float, default=None)
+    parser.add_argument('--out-dir', type=Path, default=None)
     args = parser.parse_args()
 
-    cfg = yaml.safe_load(args.config.read_text())
-    post = cfg['window'].get('post_r')
-    use_time_channel = cfg['window'].get('temporal_position_channel', False)
+    import torch
 
-    norm_path = resolve_norm_path(args.checkpoint, cfg)
-    norm = json.loads(norm_path.read_text())
-    mean, std = norm['mean'], norm['std']
-
+    cfg = load_config(args.config)
     device = torch.device('cuda' if torch.cuda.is_available() else 'cpu')
-    model_cls = MODELS[cfg['model']['architecture'].split(' ')[0]]
-    model = model_cls().to(device)
-    model.load_state_dict(torch.load(args.checkpoint, map_location=device))
+    mean, std = resolve_normalization(cfg, args.checkpoint, args.train_mean, args.train_std,
+                                      args.norm_json, args.qtdb_dir)
+    model = load_model(cfg, args.checkpoint, device)
 
-    ludb_test = read_split('ludb_test.txt')
-    rows = [per_record_analysis(r, args.ludb_dir, model, device, post, use_time_channel, mean, std)
-            for r in ludb_test]
-    df = pd.DataFrame(rows)
+    adaptation_records = read_split('ludb_adaptation.txt')
+    records = ludb_records_for_table7(args.records, list_ludb_records(args.ludb_dir), read_split('ludb_test.txt'))
+    leaked = sorted(set(records) & set(adaptation_records), key=int)
+    print(f'{len(records)} records ({args.records}); adaptation records included: {len(leaked)} {leaked}')
 
-    error_cols = ['total_r_errors', 'missed_r_rate', 'false_positive_r_rate', 'r_timing_error_ms']
-    outcome_cols = ['p_f1', 't_f1', 'pt_macro_f1']
-    table = spearman_correlation_table(df, error_cols, outcome_cols)
+    rows = []
+    for index, record_name in enumerate(records, 1):
+        rows.append({'record': record_name,
+                     **r_audit(record_name, args.ludb_dir),
+                     **downstream(record_name, args.ludb_dir, model, cfg, mean, std, device),
+                     'in_adaptation_set': record_name in adaptation_records})
+        if index % 30 == 0:
+            print(f'  {index}/{len(records)} records')
+    per_record = pd.DataFrame(rows)
 
-    out_rows = []
-    for err_col in error_cols:
-        row = {'r_error_measure': err_col}
-        for out_col in outcome_cols:
-            rho, p_value = table[err_col][out_col]
-            row[f'{out_col}_spearman_rho'] = round(rho, 4)
-            row[f'{out_col}_sig'] = significance_code(p_value)
-        out_rows.append(row)
+    table_all = spearman_correlation_table(per_record)
+    with_p = per_record[per_record['reference_p_waves'] > 0]
+    table_with_p = spearman_correlation_table(with_p)
+    difficult = summarize_qualitative_cases(per_record, adaptation_records=adaptation_records)
 
-    out_dir = ROOT / 'results' / 'correlations'
+    out_dir = args.out_dir or ROOT / 'results' / 'regenerated' / f'correlations_{args.records}'
     out_dir.mkdir(parents=True, exist_ok=True)
-    df.to_csv(out_dir / 'per_record_r_error_and_f1.csv', index=False)
-    pd.DataFrame(out_rows).to_csv(out_dir / 'r_error_correlations.csv', index=False)
-    print(pd.DataFrame(out_rows).to_string(index=False))
-    print(f'\nWrote {out_dir}/r_error_correlations.csv (compare against the committed reference, Table 7)')
+    per_record.to_csv(out_dir / 'per_record.csv', index=False)
+    table_all.to_csv(out_dir / 'r_error_correlations.csv', index=False)
+    table_with_p.to_csv(out_dir / 'r_error_correlations_with_p_waves.csv', index=False)
+    difficult.to_csv(out_dir / 'difficult_records.csv', index=False)
+
+    rho_columns = ['r_error_measure'] + [c for c in table_all.columns if c.endswith(('_rho', '_sig'))]
+    print(f'\nTable 7 - all {len(per_record)} records:')
+    print(table_all[rho_columns].to_string(index=False))
+    print(f'\nTable 7 - {len(with_p)} records with at least one annotated P wave '
+          f'({len(per_record) - len(with_p)} records without P waves excluded):')
+    print(table_with_p[rho_columns].to_string(index=False))
+    print('\nSection 4.8 - records with P F1 = 0, most R errors first:')
+    print(difficult.head(15).to_string(index=False))
+
+    reference_path = ROOT / 'results' / 'correlations' / 'r_error_correlations.csv'
+    if args.records == 'published' and reference_path.exists():
+        reference = pd.read_csv(reference_path)
+        merged = reference.merge(table_all, on='r_error_measure', suffixes=('_paper', '_regenerated'))
+        print(f'\nComparison with {reference_path.relative_to(ROOT)} (published record set):')
+        for outcome in ('p_f1', 't_f1', 'pt_macro_f1'):
+            merged[f'{outcome}_abs_diff'] = (merged[f'{outcome}_spearman_rho_regenerated']
+                                             - merged[f'{outcome}_spearman_rho_paper']).abs()
+        print(merged[['r_error_measure'] + [c for c in merged.columns if c.endswith('_abs_diff')]].to_string(index=False))
+    print(f'\nWrote {out_dir}')
 
 
 if __name__ == '__main__':
