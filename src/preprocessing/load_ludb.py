@@ -8,20 +8,27 @@ from .windowing import create_windows, create_fixed_windows
 from ..r_peak.pan_tompkins import pan_tompkins_r_peaks
 
 
-def ludb_record(record_name, post, ludb_dir):
-    """Load one LUDB record and return R-centered ``(windows, labels)`` arrays.
+def load_ludb_signal(record_name, ludb_dir):
+    """Load one LUDB record as a continuous 250 Hz lead-II signal with 3-class labels.
 
-    LUDB's lead II is used as the counterpart to QTDB's MLII channel. The
-    signal is polyphase-resampled from 500 Hz to 250 Hz (``up=1, down=2``) and
-    annotation sample indices are scaled by the same factor (``sample_scale=0.5``).
+    Returns ``(ecg, labels, annotation)``. LUDB's lead II is used as the
+    counterpart to QTDB's MLII channel. The signal is polyphase-resampled from
+    500 Hz to 250 Hz (``up=1, down=2``) and annotation sample indices are
+    scaled by the same factor (``sample_scale=0.5``).
     """
     path = str(ludb_dir / record_name)
     record = wfdb.rdrecord(path)
     lead = record.sig_name.index('ii')
     ecg = resample_poly(record.p_signal[:, lead].astype(np.float32), up=1, down=2)
-    labels = generate_labels(wfdb.rdann(path, 'ii'), len(ecg), sample_scale=0.5)
+    annotation = wfdb.rdann(path, 'ii')
+    labels = generate_labels(annotation, len(ecg), sample_scale=0.5)
     size = min(len(ecg), len(labels))
-    ecg, labels = ecg[:size], labels[:size]
+    return ecg[:size], labels[:size], annotation
+
+
+def ludb_record(record_name, post, ludb_dir):
+    """Load one LUDB record and return R-centered ``(windows, labels)`` arrays."""
+    ecg, labels, _ = load_ludb_signal(record_name, ludb_dir)
     r_peaks = pan_tompkins_r_peaks(ecg, 250.0)
     return create_windows(ecg, labels, r_peaks, post)
 

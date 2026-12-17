@@ -1,33 +1,36 @@
-"""Boundary-level (onset/offset) delineation error in milliseconds (paper Section 4.5, Table 5).
+"""Boundary-level (onset/offset) delineation error (paper Section 4.5, Table 5).
 
-Computed only for successfully matched events (see `event_metrics.match_events`):
-predicted onset/offset boundaries are compared with the corresponding reference
-boundaries. Positive signed error indicates a later prediction; negative
-indicates earlier. Reported as mean absolute error (MAE) per wave/boundary.
+Port of the boundary summary in ``PQRST_mapping/notebooks/trainingLoopForCOLAB.ipynb``,
+cell 16 (``boundary_summary``), whose saved output is
+``reviewer2_artifacts/reviewer4_boundary_results.csv``.
+
+Boundary errors exist only for events matched by ``event_metrics.match_events``
+(centre distance <= 25 samples), so Table 5 complements Table 4's event
+counts rather than replacing them. Errors from all matched events of all 180
+test records are POOLED per (seed, wave, boundary) before summarising; the
+MAE is not an average of per-record MAEs.
+
+Signed error = predicted boundary - reference boundary, in ms
+(positive = predicted later, negative = predicted earlier).
 """
 import numpy as np
-
-from .event_metrics import extract_events, match_events
-
-
-def boundary_errors_ms(y_true, y_pred, class_index, sampling_rate_hz, tolerance=25):
-    """Signed onset/offset errors (ms) for every matched event of one class."""
-    ref_events = extract_events(y_true, class_index)
-    pred_events = extract_events(y_pred, class_index)
-    tp_pairs, _, _ = match_events(pred_events, ref_events, tolerance)
-
-    ms_per_sample = 1000.0 / sampling_rate_hz
-    onset_errors, offset_errors = [], []
-    for p_idx, r_idx in tp_pairs:
-        p_on, p_off = pred_events[p_idx]
-        r_on, r_off = ref_events[r_idx]
-        onset_errors.append((p_on - r_on) * ms_per_sample)
-        offset_errors.append((p_off - r_off) * ms_per_sample)
-    return np.asarray(onset_errors), np.asarray(offset_errors)
+import pandas as pd
 
 
-def boundary_mae(y_true, y_pred, class_index, sampling_rate_hz, tolerance=25):
-    onset_errors, offset_errors = boundary_errors_ms(y_true, y_pred, class_index, sampling_rate_hz, tolerance)
-    onset_mae = float(np.mean(np.abs(onset_errors))) if len(onset_errors) else float('nan')
-    offset_mae = float(np.mean(np.abs(offset_errors))) if len(offset_errors) else float('nan')
-    return {'onset_mae_ms': onset_mae, 'offset_mae_ms': offset_mae}
+def summarize_boundary_errors(boundary_events_df, group_columns=('seed', 'wave', 'boundary')):
+    """Table 5: per group, mean signed error, SD (ddof=1), MAE, median absolute error, min, max, count."""
+    rows = []
+    for keys, group in boundary_events_df.groupby(list(group_columns)):
+        errors = group['error_ms'].to_numpy(dtype=float)
+        row = dict(zip(group_columns, keys if isinstance(keys, tuple) else (keys,)))
+        row.update({
+            'mean_error_ms': float(errors.mean()),
+            'sd_ms': float(errors.std(ddof=1)) if len(errors) > 1 else 0.0,
+            'mae_ms': float(np.abs(errors).mean()),
+            'median_ae_ms': float(np.median(np.abs(errors))),
+            'min_ms': float(errors.min()),
+            'max_ms': float(errors.max()),
+            'matched_events': int(len(errors)),
+        })
+        rows.append(row)
+    return pd.DataFrame(rows)

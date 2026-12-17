@@ -14,10 +14,10 @@ What this script actually does, in order:
 What this script does NOT do (each needs a human choice of checkpoint/seed,
 so they are separate commands rather than folded in here):
   - Event-level / boundary-level regeneration (Tables 4/5) — run
-    scripts/generate_event_boundary_report.py once per seed against a chosen
-    A4 checkpoint, then combine the per-seed CSVs it writes.
-  - R-error correlation regeneration (Table 7) — run
-    scripts/generate_correlation_analysis.py against a chosen A4 checkpoint.
+    scripts/generate_event_boundary_report.py with the R6 adapted checkpoints
+    of seeds 1-3 (the model the published tables used).
+  - R-error correlation regeneration (Table 7, Section 4.8) — run
+    scripts/generate_correlation_analysis.py against a chosen checkpoint.
   - The R4 failure-analysis decoder (Section 4.3) — run
     scripts/run_r4_decoder.py against a trained R1 checkpoint.
 

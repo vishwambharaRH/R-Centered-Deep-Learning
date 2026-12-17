@@ -109,14 +109,17 @@ python scripts/reproduce_all_results.py --qtdb-dir <path> --ludb-dir <path>
 R-peak audit (Table 6, no trained model needed), and — unless
 `--skip-training` — the full A0-A4 training + evaluation sweep (Table 2). It
 does **not** regenerate the event-level, boundary-level, or correlation
-tables end-to-end on its own, since those need a specific chosen checkpoint;
-run these against a trained A4 checkpoint instead:
+tables end-to-end on its own, since those need specific trained checkpoints.
+The published Tables 4 and 5 used the R6 adapted model (seeds 1-3); see
+`results/README.md` for how each table was produced and the known issues in
+the published Table 7:
 
 ```bash
-python scripts/generate_event_boundary_report.py --config configs/A4.yaml \
-    --checkpoint checkpoints/A4_seed1.pth --ludb-dir <path> --seed 1   # Tables 4 & 5
-python scripts/generate_correlation_analysis.py --config configs/A4.yaml \
-    --checkpoint checkpoints/A4_seed1.pth --ludb-dir <path>            # Table 7
+python scripts/generate_event_boundary_report.py \
+    --run 1 <R6_adapted_seed1> --run 2 <R6_adapted_seed2> --run 3 <R6_adapted_seed3> \
+    --ludb-dir <path> --qtdb-dir <path>                                # Tables 4 & 5
+python scripts/generate_correlation_analysis.py --config <config> \
+    --checkpoint <path> --ludb-dir <path> --qtdb-dir <path>            # Table 7, Section 4.8
 python scripts/run_r4_decoder.py --r1-checkpoint checkpoints/R1_seed1.pth \
     --qtdb-dir <path> --ludb-dir <path> --train-mean <m> --train-std <s>  # Section 4.3 (R4)
 ```

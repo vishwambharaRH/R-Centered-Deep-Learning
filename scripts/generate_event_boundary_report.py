@@ -1,103 +1,137 @@
 #!/usr/bin/env python3
-"""Regenerate results/event_level/event_metrics.csv and results/boundary_level/boundary_metrics.csv
-(Tables 4 and 5) from a trained, adapted checkpoint's predictions on the LUDB test set.
+"""Regenerate Tables 4 (event level) and 5 (boundary level) of the paper.
 
-Usage:
-    python scripts/generate_event_boundary_report.py --config configs/A4.yaml \
-        --checkpoint checkpoints/A4_seed1.pth --ludb-dir /path/to/ludb/1.0.1/data --seed 1
+Reproduces ``PQRST_mapping/notebooks/trainingLoopForCOLAB.ipynb`` cell 16, which
+produced the published numbers (saved as ``reviewer4_event_results.csv`` and
+``reviewer4_boundary_results.csv``):
+
+- model: R6 adapted (``configs/developmental/R6.yaml``), seeds 1-3;
+- records: the 180 LUDB test records (``data/splits/ludb_test.txt``);
+- each record's window predictions are vote-reconstructed into one full-record
+  prediction (``src/analysis/reconstruction.py``);
+- P and T events are matched one-to-one by centre distance <= 25 samples
+  (``src/analysis/event_metrics.py``);
+- Table 4 sums TP/FP/FN over records per seed; Table 5 pools signed boundary
+  errors of all matched events per seed, wave and boundary.
+
+Usage (one --run per seed; normalization recomputed from QTDB training data):
+    python scripts/generate_event_boundary_report.py \
+        --run 1 checkpoints/R6_adapted_seed1.pt \
+        --run 2 checkpoints/R6_adapted_seed2.pt \
+        --run 3 checkpoints/R6_adapted_seed3.pt \
+        --ludb-dir /path/to/ludb/1.0.1/data --qtdb-dir /path/to/qtdb/1.0.0
+
+Outputs go to results/regenerated/event_boundary/ (the committed reference
+tables are not overwritten), and the script prints a comparison against
+results/event_level/event_metrics.csv and results/boundary_level/boundary_metrics.csv.
 """
 import argparse
-import json
-import re
 import sys
 from pathlib import Path
 
 import pandas as pd
-import torch
-import yaml
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
-from src.preprocessing.load_ludb import ludb_record  # noqa: E402
-from src.preprocessing.windowing import build_partition, time_channel  # noqa: E402
-from src.preprocessing.normalization import apply  # noqa: E402
-from src.models.cnn_bilstm import RPeakGuidedML2, RPeakTimeML2  # noqa: E402
-from src.training.train import predict  # noqa: E402
-from src.analysis.event_metrics import event_level_metrics  # noqa: E402
-from src.analysis.boundary_metrics import boundary_mae  # noqa: E402
-
-MODELS = {'RPeakGuidedML2': RPeakGuidedML2, 'RPeakTimeML2': RPeakTimeML2}
-SAMPLING_RATE_HZ = 250
+from src.analysis.event_metrics import evaluate_wave, summarize_events, SAMPLING_RATE_HZ  # noqa: E402
+from src.analysis.boundary_metrics import summarize_boundary_errors  # noqa: E402
+from src.analysis.reconstruction import load_ludb_full_record, predict_full_record  # noqa: E402
+from src.training.checkpoints import load_config, load_model, read_split, resolve_normalization  # noqa: E402
 
 
-def read_split(name):
-    return [l.strip() for l in (ROOT / 'data' / 'splits' / name).read_text().splitlines() if l.strip()]
+def evaluate_seed(seed, checkpoint, cfg, args, device):
+    post = cfg['window']['post_r']
+    use_time_channel = cfg['window'].get('temporal_position_channel', False)
+    mean, std = resolve_normalization(cfg, checkpoint, args.train_mean, args.train_std, args.norm_json, args.qtdb_dir)
+    print(f'seed {seed}: {checkpoint} | normalization mean={mean:.6f} std={std:.6f}')
+    model = load_model(cfg, checkpoint, device)
+
+    test_records = read_split('ludb_test.txt')
+    adaptation_records = set(read_split('ludb_adaptation.txt'))
+    assert len(test_records) == 180 and adaptation_records.isdisjoint(test_records)
+
+    record_rows, boundary_rows = [], []
+    for index, record_name in enumerate(sorted(test_records), 1):  # string order, as in the notebook
+        ecg, labels, windows, offsets = load_ludb_full_record(record_name, args.ludb_dir, post)
+        prediction = predict_full_record(model, windows, offsets, len(ecg), mean, std, post, use_time_channel, device)
+        assert len(prediction) == len(labels)
+        for class_index in (1, 2):
+            row, errors = evaluate_wave(labels, prediction, class_index, SAMPLING_RATE_HZ)
+            row.update({'seed': seed, 'record': record_name})
+            record_rows.append(row)
+            boundary_rows.extend({**error, 'seed': seed, 'record': record_name} for error in errors)
+        if index % 30 == 0:
+            print(f'  {index}/{len(test_records)} records')
+    return record_rows, boundary_rows
 
 
-def resolve_norm_path(checkpoint_path, cfg):
-    match = re.match(r'(.+)_seed(\d+)\.pth$', checkpoint_path.name)
-    experiment, seed = match.group(1), match.group(2)
-    if experiment == 'A4':
-        experiment = cfg['training'].get('base_checkpoint', 'A3')
-    return checkpoint_path.parent / f'{experiment}_seed{seed}_norm.json'
+def compare(regenerated, reference_path, keys, columns, tolerance):
+    if not reference_path.exists():
+        return
+    reference = pd.read_csv(reference_path)
+    merged = reference.merge(regenerated, on=keys, suffixes=('_paper', '_regenerated'))
+    print(f'\nComparison with {reference_path.relative_to(ROOT)}:')
+    worst = 0.0
+    for column in columns:
+        difference = (merged[f'{column}_regenerated'] - merged[f'{column}_paper']).abs()
+        merged[f'{column}_abs_diff'] = difference
+        worst = max(worst, float(difference.max()))
+    print(merged.to_string(index=False))
+    verdict = 'MATCHES the paper' if worst <= tolerance else 'DIFFERS from the paper'
+    print(f'Largest absolute difference: {worst:.4g} -> {verdict} (tolerance {tolerance})')
 
 
 def main():
-    parser = argparse.ArgumentParser()
-    parser.add_argument('--config', required=True, type=Path)
-    parser.add_argument('--checkpoint', required=True, type=Path)
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument('--config', type=Path, default=ROOT / 'configs' / 'developmental' / 'R6.yaml',
+                        help='Model config (default: R6, the model behind the published Tables 4 and 5).')
+    parser.add_argument('--run', nargs=2, action='append', required=True, metavar=('SEED', 'CHECKPOINT'),
+                        help='A seed and its checkpoint; repeat once per seed.')
     parser.add_argument('--ludb-dir', required=True, type=Path)
-    parser.add_argument('--seed', required=True, type=int, help='Used only to label the output rows.')
+    parser.add_argument('--qtdb-dir', type=Path, default=None,
+                        help='Recompute QTDB-training normalization statistics from raw QTDB.')
+    parser.add_argument('--norm-json', type=Path, default=None)
+    parser.add_argument('--train-mean', type=float, default=None)
+    parser.add_argument('--train-std', type=float, default=None)
+    parser.add_argument('--out-dir', type=Path, default=ROOT / 'results' / 'regenerated' / 'event_boundary')
     args = parser.parse_args()
 
-    cfg = yaml.safe_load(args.config.read_text())
-    post = cfg['window'].get('post_r')
-    use_time_channel = cfg['window'].get('temporal_position_channel', False)
+    import torch
 
-    norm_path = resolve_norm_path(args.checkpoint, cfg)
-    norm = json.loads(norm_path.read_text())
-    mean, std = norm['mean'], norm['std']
-
+    cfg = load_config(args.config)
     device = torch.device('cuda' if torch.cuda.is_available() else 'cpu')
-    model_cls = MODELS[cfg['model']['architecture'].split(' ')[0]]
-    model = model_cls().to(device)
-    model.load_state_dict(torch.load(args.checkpoint, map_location=device))
 
-    ludb_test = read_split('ludb_test.txt')
-    X_test, y_test, _, _ = build_partition(ludb_test, ludb_record, post, args.ludb_dir)
-    X_test_norm = apply(X_test, mean, std)
-    X_test_norm = time_channel(X_test_norm, pre=120, post=post) if use_time_channel else X_test_norm[:, None]
-    y_pred = predict(model, X_test_norm, device)
+    record_rows, boundary_rows = [], []
+    for seed, checkpoint in args.run:
+        rows, errors = evaluate_seed(int(seed), Path(checkpoint), cfg, args, device)
+        record_rows.extend(rows)
+        boundary_rows.extend(errors)
 
-    event_rows, boundary_rows = [], []
-    for class_index, wave in [(1, 'P'), (2, 'T')]:
-        metrics = event_level_metrics(y_test, y_pred, class_index)
-        event_rows.append({'seed': args.seed, 'wave': wave,
-                            'sensitivity': round(metrics['sensitivity'], 4),
-                            'ppv': round(metrics['ppv'], 4),
-                            'f1': round(metrics['f1'], 4)})
-        mae = boundary_mae(y_test, y_pred, class_index, SAMPLING_RATE_HZ)
-        boundary_rows.append({'seed': args.seed, 'wave': wave, 'boundary': 'onset',
-                               'mae_ms': round(mae['onset_mae_ms'], 2)})
-        boundary_rows.append({'seed': args.seed, 'wave': wave, 'boundary': 'offset',
-                               'mae_ms': round(mae['offset_mae_ms'], 2)})
+    per_record = pd.DataFrame(record_rows)
+    boundary_events = pd.DataFrame(boundary_rows)
+    events = summarize_events(per_record)                      # Table 4
+    boundaries = summarize_boundary_errors(boundary_events)    # Table 5
 
-    event_dir = ROOT / 'results' / 'event_level'
-    boundary_dir = ROOT / 'results' / 'boundary_level'
-    event_dir.mkdir(parents=True, exist_ok=True)
-    boundary_dir.mkdir(parents=True, exist_ok=True)
+    args.out_dir.mkdir(parents=True, exist_ok=True)
+    per_record.to_csv(args.out_dir / 'event_per_record.csv', index=False)
+    boundary_events.to_csv(args.out_dir / 'boundary_events.csv', index=False)
+    events.to_csv(args.out_dir / 'event_metrics.csv', index=False)
+    boundaries.to_csv(args.out_dir / 'boundary_metrics.csv', index=False)
 
-    event_csv = event_dir / f'event_metrics_seed{args.seed}.csv'
-    boundary_csv = boundary_dir / f'boundary_metrics_seed{args.seed}.csv'
-    pd.DataFrame(event_rows).to_csv(event_csv, index=False)
-    pd.DataFrame(boundary_rows).to_csv(boundary_csv, index=False)
+    print('\nTable 4 - event level (counts summed over the 180 test records):')
+    print(events.round(4).to_string(index=False))
+    print('\nTable 5 - boundary level (errors pooled over matched events):')
+    print(boundaries.round(2).to_string(index=False))
 
-    print(pd.DataFrame(event_rows).to_string(index=False))
-    print(pd.DataFrame(boundary_rows).to_string(index=False))
-    print(f'\nWrote {event_csv} and {boundary_csv}. '
-          f'Merge across seeds into results/event_level/event_metrics.csv and '
-          f'results/boundary_level/boundary_metrics.csv to compare against Tables 4/5.')
+    events_for_compare = events[['seed', 'wave', 'sensitivity', 'ppv', 'f1']]
+    compare(events_for_compare, ROOT / 'results' / 'event_level' / 'event_metrics.csv',
+            ['seed', 'wave'], ['sensitivity', 'ppv', 'f1'], tolerance=5e-5)
+    boundaries_for_compare = boundaries.assign(boundary=boundaries['boundary'].str.lower())[
+        ['seed', 'wave', 'boundary', 'mae_ms']]
+    compare(boundaries_for_compare, ROOT / 'results' / 'boundary_level' / 'boundary_metrics.csv',
+            ['seed', 'wave', 'boundary'], ['mae_ms'], tolerance=0.005)
+    print(f'\nWrote {args.out_dir}')
 
 
 if __name__ == '__main__':
